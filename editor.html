@@ -113,6 +113,17 @@
     .thumb-item.active { border-color: #2454c7; background: #eef2fb; }
     .thumb-item canvas { max-width: 100%; border-radius: 4px; box-shadow: 0 2px 8px rgba(0,0,0,0.12); background: #fff; }
     .thumb-label { font-size: 0.66rem; color: #8090b0; font-weight: 500; }
+    .thumb-item { position: relative; }
+    .thumb-del {
+      position: absolute; top: 6px; right: 6px; width: 20px; height: 20px; border-radius: 50%;
+      background: #e74c3c; color: #fff; font-size: 13px; line-height: 20px; text-align: center;
+      cursor: pointer; display: none; box-shadow: 0 1px 4px rgba(0,0,0,0.25);
+    }
+    .thumb-item:hover .thumb-del { display: block; }
+    .thumb-del:hover { background: #c0392b; }
+    .page-actions { display: flex; gap: 6px; padding: 0 10px 8px; }
+    .page-actions .btn { flex: 1; justify-content: center; padding: 5px 6px; font-size: 0.72rem; }
+    .page-actions .btn:disabled { opacity: 0.4; cursor: not-allowed; }
 
     /* ── CANVAS AREA ── */
     #canvas-area {
@@ -342,6 +353,10 @@
 <div id="main">
   <div id="sidebar">
     <h3>Pages</h3>
+    <div class="page-actions">
+      <button class="btn btn-tool" id="btn-add-page" onclick="addBlankPage()" title="Insert a blank page after the current page" disabled>&#43; Add</button>
+      <button class="btn btn-danger" id="btn-del-page" onclick="deletePage()" title="Delete the current page" disabled>&#128465; Delete</button>
+    </div>
     <div id="thumbs-list">
       <div id="no-pdf-msg">
         <span class="big">&#128196;</span>
@@ -694,6 +709,65 @@ async function createNewPDF() {
   await openPdfBytes(await doc.save(), 'new.pdf');
 }
 
+// ── Add / delete pages ─────────────────────────────────────
+// The page list is changed in the PDF bytes (pdf-lib), then everything that is keyed by page
+// number (added items, text edits) is moved to its new page number.
+let pageOpBusy = false;
+async function changePages(mutate, mapPage, goTo) {
+  if (pageOpBusy) return;
+  pageOpBusy = true;
+  try {
+    if (activeEntry) deactivateSpan();
+    if (selectedItem && selectedItem.type === 'text') stopEditing(selectedItem);
+    const edit = await PDFDocument.load(pdfBytes, { ignoreEncryption: true });
+    mutate(edit);
+    const bytes = new Uint8Array(await edit.save());
+    const doc = await pdfjsLib.getDocument({ data: bytes.slice() }).promise;
+
+    // move per-page state to the new page numbers
+    for (const store of [overlays, pageTexts, spanEdits]) {
+      const old = { ...store };
+      Object.keys(store).forEach(k => delete store[k]);
+      for (const [k, v] of Object.entries(old)) {
+        const np = mapPage(+k);
+        if (np == null) continue;
+        store[np] = v;
+        if (Array.isArray(v)) v.forEach(x => { x.page = np; });
+      }
+    }
+    selectedItem = null;
+    if (pdfDoc) pdfDoc.destroy();
+    pdfDoc = doc; pdfBytes = bytes; totalPages = doc.numPages; currentPage = 0;
+    await renderPage(clamp(goTo, 1, totalPages));
+    buildThumbnails(doc);
+    updateStatus();
+  } catch (err) {
+    console.error(err);
+    toast('Could not change pages: ' + err.message, 'error');
+  } finally {
+    pageOpBusy = false;
+  }
+}
+
+async function addBlankPage() {
+  if (!pdfDoc) return;
+  const at = currentPage;                                   // new page goes right after this one
+  const w = pageSize.w, h = pageSize.h;                     // same size as the page being viewed
+  await changePages(d => d.insertPage(at, [w, h]), p => p > at ? p + 1 : p, at + 1);
+  toast(`Blank page added as page ${at + 1}`, 'success');
+}
+
+async function deletePage(n = currentPage) {
+  if (!pdfDoc) return;
+  if (totalPages < 2) { toast('A PDF needs at least one page', 'error'); return; }
+  const n_edits = (overlays[n] || []).length + Object.keys(spanEdits[n] || {}).length;
+  const msg = `Delete page ${n} of ${totalPages}?` + (n_edits ? `\n\nThe ${n_edits} edit(s) on it will be removed too.` : '')
+            + '\n\nThe file on your computer is not changed until you save.';
+  if (!confirm(msg)) return;
+  await changePages(d => d.removePage(n - 1), p => p === n ? null : p > n ? p - 1 : p, n > totalPages - 1 ? n - 1 : n);
+  toast(`Page ${n} deleted`, 'success');
+}
+
 // ── Thumbnails ─────────────────────────────────────────────
 async function buildThumbnails(doc) {
   const list = $('thumbs-list');
@@ -706,7 +780,10 @@ async function buildThumbnails(doc) {
     const c = document.createElement('canvas');
     const lbl = document.createElement('div');
     lbl.className = 'thumb-label'; lbl.textContent = 'Page ' + i;
-    item.append(c, lbl);
+    const del = document.createElement('div');
+    del.className = 'thumb-del'; del.textContent = '×'; del.title = 'Delete page ' + i;
+    del.addEventListener('click', e => { e.stopPropagation(); deletePage(i); });
+    item.append(c, lbl, del);
     item.addEventListener('click', () => goToPage(i));
     list.appendChild(item);
     canvases.push(c);
@@ -1563,6 +1640,8 @@ function updateStatus() {
   $('st-tool').textContent = 'Tool: ' + { select: 'Select', text: 'Add Text', white: 'Cover/Whiteout' }[currentTool];
   $('st-overlays').textContent = `Overlays: ${nOv} · Text edits: ${nEd}`;
   $('zoom-label').textContent = zoomPct + '%';
+  $('btn-add-page').disabled = !pdfDoc;
+  $('btn-del-page').disabled = !pdfDoc || totalPages < 2;
 }
 
 function toast(msg, type = 'info') {
