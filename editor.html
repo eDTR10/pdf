@@ -280,7 +280,7 @@
   <div class="tb-group">
     <span class="tb-group-label">File</span>
     <div class="tb-group-row">
-      <button class="btn btn-primary" onclick="document.getElementById('file-input').click()" title="Open a PDF, or pick images to turn them into a PDF">&#128194; Open</button>
+      <button class="btn btn-primary" onclick="document.getElementById('file-input').click()" title="Open PDFs or images. If a PDF is already open, the new files are added after its last page.">&#128194; Open / Add</button>
       <button class="btn btn-tool" onclick="createNewPDF()" title="Create a blank A4 PDF">&#43; New PDF</button>
       <input type="file" id="file-input" accept=".pdf,application/pdf,image/*" multiple style="display:none" />
     </div>
@@ -372,8 +372,8 @@
       <div id="overlay-layer"></div>
       <div id="drop-zone">
         <div class="dz-icon">&#128196;</div>
-        <div class="dz-text">Drop a PDF or images here</div>
-        <div class="dz-sub">Images are combined into a new PDF (one page each).<br>Or click "Open" above.</div>
+        <div class="dz-text">Drop PDFs or images here</div>
+        <div class="dz-sub">Several files are combined into one PDF (images get one page each).<br>Drop more later to add pages. Or click "Open / Add" above.</div>
       </div>
     </div>
   </div>
@@ -534,12 +534,14 @@ $('image-input').addEventListener('change', async e => {
 const isPdfFile = f => f.type === 'application/pdf' || /\.pdf$/i.test(f.name);
 const isImageFile = f => f.type.startsWith('image/') || /\.(png|jpe?g|gif|webp|bmp|avif)$/i.test(f.name);
 
+// PDFs (and anything picked with "Open") become pages: they start a new document when none is open,
+// otherwise they are added after the last page and the pages/edits already there are kept.
+// Images dropped on an open page are placed on that page instead.
 async function openFiles(files, { asNewDoc = false, dropPoint = null } = {}) {
-  const pdf = files.find(isPdfFile);
+  const pdfs = files.filter(isPdfFile);
   const imgs = files.filter(isImageFile);
-  if (pdf) return loadPdfFile(pdf);
-  if (!imgs.length) return toast('Unsupported file — use a PDF or an image.', 'error');
-  if (!pdfDoc || asNewDoc) return imagesToPdf(imgs);
+  if (!pdfs.length && !imgs.length) return toast('Unsupported file — use a PDF or an image.', 'error');
+  if (pdfs.length || !pdfDoc || asNewDoc) return addFilesAsPages(files.filter(f => isPdfFile(f) || isImageFile(f)));
   let off = 0;
   for (const f of imgs) { await addImageFromFile(f, dropPoint, off); off += 15; }
 }
@@ -634,21 +636,65 @@ async function loadImageFile(file) {
   return out;
 }
 
+// One page per image: fits within A4 (matching orientation), the page takes the image's aspect ratio.
+async function addImagePage(doc, file) {
+  const img = await loadImageFile(file);
+  if (!img) return false;
+  const emb = img.mime === 'image/png' ? await doc.embedPng(img.bytes) : await doc.embedJpg(img.bytes);
+  const [maxW, maxH] = img.width > img.height ? [841.89, 595.28] : [595.28, 841.89];
+  const s = Math.min(maxW / img.width, maxH / img.height);
+  const w = img.width * s, h = img.height * s;
+  doc.addPage([w, h]).drawImage(emb, { x: 0, y: 0, width: w, height: h });
+  URL.revokeObjectURL(img.url);
+  return true;
+}
+
+// Copies the pages of every PDF (and one page per image) into `doc`, in the order given.
+async function appendFilesTo(doc, files) {
+  let added = 0;
+  for (const f of files) {
+    try {
+      if (isPdfFile(f)) {
+        const src = await PDFDocument.load(new Uint8Array(await f.arrayBuffer()), { ignoreEncryption: true });
+        const pages = await doc.copyPages(src, src.getPageIndices());
+        pages.forEach(pg => doc.addPage(pg));
+        added += pages.length;
+      } else if (await addImagePage(doc, f)) added++;
+    } catch (err) {
+      console.error(err);
+      toast(`Could not add ${f.name}: ${err.message}`, 'error');
+    }
+  }
+  return added;
+}
+
+async function addFilesAsPages(files) {
+  if (!files.length) return;
+  toast(pdfDoc ? `Adding ${files.length} file(s)…` : `Opening ${files.length} file(s)…`);
+  try {
+    if (!pdfDoc) {
+      const doc = await PDFDocument.create();
+      if (!await appendFilesTo(doc, files)) return toast('Nothing could be opened.', 'error');
+      const name = files.length === 1 ? files[0].name.replace(/\.[^.]+$/, '') : 'merged';
+      await openPdfBytes(new Uint8Array(await doc.save()), name + '.pdf');
+      return;
+    }
+    const first = totalPages + 1;
+    let added = 0;
+    await changePages(async d => { added = await appendFilesTo(d, files); }, p => p, first);
+    if (!added) return;
+    toast(`${added} page(s) added at the end (pages ${first}–${totalPages})`, 'success');
+  } catch (err) {
+    console.error(err);
+    toast('Could not add files: ' + err.message, 'error');
+  }
+}
+
 async function imagesToPdf(files) {
   toast(`Creating PDF from ${files.length} image(s)…`);
   try {
     const doc = await PDFDocument.create();
-    for (const f of files) {
-      const img = await loadImageFile(f);
-      if (!img) continue;
-      const emb = img.mime === 'image/png' ? await doc.embedPng(img.bytes) : await doc.embedJpg(img.bytes);
-      // Fit within A4 (matching orientation); the page takes the image's aspect ratio.
-      const [maxW, maxH] = img.width > img.height ? [841.89, 595.28] : [595.28, 841.89];
-      const s = Math.min(maxW / img.width, maxH / img.height);
-      const w = img.width * s, h = img.height * s;
-      doc.addPage([w, h]).drawImage(emb, { x: 0, y: 0, width: w, height: h });
-      URL.revokeObjectURL(img.url);
-    }
+    for (const f of files) await addImagePage(doc, f);
     if (!doc.getPageCount()) return toast('No usable images.', 'error');
     const bytes = await doc.save();
     const base = files.length === 1 ? files[0].name.replace(/\.[^.]+$/, '') : 'images';
@@ -675,12 +721,6 @@ async function addImageFromFile(file, at, offset = 0) {
 }
 
 // ── Open / create ──────────────────────────────────────────
-async function loadPdfFile(file) {
-  toast('Loading PDF…');
-  const bytes = new Uint8Array(await file.arrayBuffer());
-  await openPdfBytes(bytes, file.name);
-}
-
 async function openPdfBytes(bytes, name) {
   let doc;
   try {
@@ -720,7 +760,7 @@ async function changePages(mutate, mapPage, goTo) {
     if (activeEntry) deactivateSpan();
     if (selectedItem && selectedItem.type === 'text') stopEditing(selectedItem);
     const edit = await PDFDocument.load(pdfBytes, { ignoreEncryption: true });
-    mutate(edit);
+    await mutate(edit);
     const bytes = new Uint8Array(await edit.save());
     const doc = await pdfjsLib.getDocument({ data: bytes.slice() }).promise;
 
